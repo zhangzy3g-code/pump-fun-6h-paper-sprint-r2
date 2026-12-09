@@ -1,10 +1,12 @@
-// Pump.fun 6H paper bot — entry point. The grader runs `node /bot/main.ts`.
+// Entry point for the Pump.fun paper-sprint bot.
+// The grader starts this file with `node /bot/main.ts`; all trading
+// decisions live in strategy.ts and are wired to the harness here.
 
 import { runBot } from './vendor/makefun-bot.ts';
-import { createStrategy, DEFAULT_PARAMS } from './strategy.ts';
+import { BASE_SETTINGS, createStrategy } from './strategy.ts';
 
-const strategy = createStrategy(DEFAULT_PARAMS);
+const bot = createStrategy(BASE_SETTINGS);
 
 await runBot({
-  onBatch: (state, batch) => strategy.onBatch(state, batch),
+  onBatch: (state, batch) => bot.onBatch(state, batch),
 });
