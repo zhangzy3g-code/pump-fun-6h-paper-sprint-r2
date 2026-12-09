@@ -8,6 +8,12 @@
 // 0.5 makes the cap bind on every coin in range, so size tracks curve depth),
 // a tight -5% stop, a trailing stop armed at +12%, a hard +50% take-profit,
 // and a 600-slot max hold.
+// v2 machinery (behind the `pyramid` flag, off in the baseline defaults):
+// bounded survivor pyramiding — a position may be added to only once it is
+// up +30% and the curve's real reserve has grown +50% since entry, at most
+// 3 adds with a 2.0 SOL per-coin cost cap; added positions exit on a wide
+// trailing stop with no hard take-profit, and a -25% disaster stop plus a
+// stop referenced to the latest buy price guard the stacked cost basis.
 // Fees are ~1.25% per side plus a flat 105k-lamport tx fee per order, so a
 // round trip costs ~2.7% of a 0.1 SOL stake — a trade must move >3% to pay.
 // Small stakes across many coins spread that cost; the 20-coin round-trip
@@ -43,7 +49,7 @@ export interface Params {
   maxRqSol: number;
   /** Slots since CreateEvent before an entry is allowed. */
   minAge: number;
-  /** SOL per position (single buy, no pyramid). */
+  /** SOL for the first buy of a position (adds are reserve-capped separately). */
   stakeSol: number;
   /** Smallest buy worth sending. */
   minBuySol: number;
@@ -75,6 +81,27 @@ export interface Params {
   probeSol: number;
   /** Most probe round trips in flight at once. */
   maxProbes: number;
+  /** v2: enable bounded survivor pyramiding (adds into winning positions). */
+  pyramid: boolean;
+  /** Add only once position value reaches cost * (1 + addGain). */
+  addGain: number;
+  /** Add only once the real reserve grew this fraction over the entry reserve. */
+  addReserveGrowth: number;
+  /** Minimum slots between two buys on the same coin. */
+  addMinGap: number;
+  /** Most adds per coin. */
+  addMax: number;
+  /** Hard cap on total cost per coin, SOL. */
+  coinCostCap: number;
+  /** v2 disaster stop: exit when value falls this far below total cost. */
+  disasterStop: number;
+  /** v2: regular stop measured from the most recent buy's unit price. */
+  stopFromLastBuy: boolean;
+  /** Exit params for positions that received at least one add. */
+  trailArmWide: number;
+  trailWide: number;
+  hardTpWide: number;
+  maxHoldWide: number;
 }
 
 export const DEFAULT_PARAMS: Params = {
@@ -106,6 +133,18 @@ export const DEFAULT_PARAMS: Params = {
   paceSecs: 21_600,
   probeSol: 0.015,
   maxProbes: 1,
+  pyramid: false,
+  addGain: 0.3,
+  addReserveGrowth: 0.5,
+  addMinGap: 60,
+  addMax: 3,
+  coinCostCap: 2.0,
+  disasterStop: 0.25,
+  stopFromLastBuy: true,
+  trailArmWide: 0.25,
+  trailWide: 0.25,
+  hardTpWide: 1e9,
+  maxHoldWide: 2400,
 };
 
 const LAMPORTS = 1e9;
@@ -132,6 +171,12 @@ interface Held {
   peakValue: number;
   exiting: boolean;
   filled: boolean;
+  /** v2 bookkeeping: adds placed, slot and unit price of the latest buy,
+   * and the real reserve (SOL) observed at first entry. */
+  adds: number;
+  lastBuySlot: number;
+  lastBuyUnit: number;
+  entryRq: number;
 }
 
 export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
@@ -211,6 +256,14 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         if (f.status === 'filled' && !f.client_id.startsWith('_')) {
           myFills++;
           myCoins.add(f.mint);
+          if (p.pyramid && f.side === 'buy') {
+            const h = held.get(f.mint);
+            const tokens = Number(f.token_amount);
+            if (h !== undefined && tokens > 0) {
+              h.lastBuyUnit = Number(f.quote_lamports) / tokens;
+              h.lastBuySlot = f.slot;
+            }
+          }
         }
       }
       for (const e of batch.events) {
@@ -280,10 +333,26 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         const cost = Number(pos.cost_lamports) / LAMPORTS;
         if (value > h.peakValue) h.peakValue = value;
         let exit = h.exiting;
-        if (!exit && value < cost * (1 - p.stopLoss)) exit = true;
-        if (!exit && h.peakValue >= cost * (1 + p.trailArm) && value < h.peakValue * (1 - p.trail)) exit = true;
-        if (!exit && value >= cost * (1 + p.hardTp)) exit = true;
-        if (!exit && now - h.opened > p.maxHold && value < cost) exit = true;
+        // Positions that received adds run the wide exit set; the rest keep
+        // the original one. With pyramiding off every branch below reduces
+        // to the original rules.
+        const wide = p.pyramid && h.adds > 0;
+        const tArm = wide ? p.trailArmWide : p.trailArm;
+        const tTrail = wide ? p.trailWide : p.trail;
+        const tTp = wide ? p.hardTpWide : p.hardTp;
+        const tHold = wide ? p.maxHoldWide : p.maxHold;
+        if (!exit && p.pyramid && value < cost * (1 - p.disasterStop)) exit = true;
+        if (!exit) {
+          if (p.pyramid && p.stopFromLastBuy && h.lastBuyUnit > 0) {
+            const tokens = Number(pos.token_amount);
+            if (tokens > 0 && (value * LAMPORTS) / tokens < h.lastBuyUnit * (1 - p.stopLoss)) exit = true;
+          } else if (value < cost * (1 - p.stopLoss)) {
+            exit = true;
+          }
+        }
+        if (!exit && h.peakValue >= cost * (1 + tArm) && value < h.peakValue * (1 - tTrail)) exit = true;
+        if (!exit && value >= cost * (1 + tTp)) exit = true;
+        if (!exit && now - h.opened > tHold && value < cost) exit = true;
         if (!exit) continue;
         h.exiting = true;
         let sellPending = false;
@@ -307,7 +376,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
       }
 
-      // Entries.
+      // Cash, slots and exposure shared by the add pass and new entries.
       let free = Number(state.freeCashLamports()) / LAMPORTS;
       let slotsLeft = state.hello.caps.max_open_positions - state.committedPositionCount();
       let mainLeft = p.maxMain - held.size;
@@ -316,6 +385,39 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         void h;
         exposure += Number(state.positions.get(mint)?.cost_lamports ?? 0n) / LAMPORTS;
       }
+
+      // v2 bounded survivor pyramiding: add to a position only when it is
+      // already winning and the curve's real reserve has actually deepened
+      // since entry; per-coin cost and total exposure stay hard-capped.
+      if (p.pyramid) {
+        for (const [mint, h] of held) {
+          if (orders.length >= cap) break;
+          if (h.exiting || !h.filled || h.adds >= p.addMax) continue;
+          if (now - h.lastBuySlot < p.addMinGap) continue;
+          if (pendingByMint.has(mint)) continue;
+          const pos = state.positions.get(mint);
+          const curve = state.curves.get(mint);
+          if (pos === undefined || curve === undefined || curve.complete) continue;
+          const value = closeValue(mint);
+          if (value === null) continue;
+          const cost = Number(pos.cost_lamports) / LAMPORTS;
+          if (value < cost * (1 + p.addGain)) continue;
+          const rqNow = Number(curve.real_quote_reserves) / LAMPORTS;
+          if (rqNow < h.entryRq * (1 + p.addReserveGrowth)) continue;
+          const capSol = Math.floor(Number(state.maxBuyLamports(mint))) / LAMPORTS;
+          let amount = Math.min(capSol, p.coinCostCap - cost, p.maxExposureSol - exposure);
+          if (amount > free - tx) amount = free - tx;
+          if (amount < p.minBuySol) continue;
+          const lamports = BigInt(Math.floor(amount * LAMPORTS));
+          orders.push({ side: 'buy', mint, quote_lamports: lamports, max_slippage_bps: p.buySlipBps });
+          free -= amount + tx;
+          exposure += amount;
+          h.adds++;
+          h.lastBuySlot = now;
+        }
+      }
+
+      // Entries.
       for (const mint of traded) {
         if (orders.length >= cap) break;
         if (slotsLeft <= 0 || mainLeft <= 0) break;
@@ -334,7 +436,16 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         orders.push({ side: 'buy', mint, quote_lamports: lamports, max_slippage_bps: p.buySlipBps });
         free -= amount + tx;
         exposure += amount;
-        held.set(mint, { opened: now, peakValue: 0, exiting: false, filled: false });
+        held.set(mint, {
+          opened: now,
+          peakValue: 0,
+          exiting: false,
+          filled: false,
+          adds: 0,
+          lastBuySlot: now,
+          lastBuyUnit: Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves),
+          entryRq: rqSol,
+        });
         t.entries++;
         slotsLeft--;
         mainLeft--;
